@@ -1,0 +1,7 @@
+node_modules/
+.pgdata/
+mock-mode.txt
+*.log
+.env
+workflow/credentials.json
+.n8n/

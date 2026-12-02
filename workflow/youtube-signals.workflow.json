@@ -1,0 +1,368 @@
+{
+  "id": "ytSignals0001",
+  "name": "YouTube product signals -> Postgres",
+  "active": false,
+  "nodes": [
+    {
+      "id": "node-1",
+      "name": "Every 6 hours",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 6
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "node-2",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "node-3",
+      "name": "Start run",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        240,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "pgSignals001",
+          "name": "Signals Postgres (local)"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO runs DEFAULT VALUES RETURNING id;",
+        "options": {}
+      }
+    },
+    {
+      "id": "node-4",
+      "name": "Load checkpoints",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        480,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "pgSignals001",
+          "name": "Signals Postgres (local)"
+        }
+      },
+      "alwaysOutputData": true,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT region, query, last_published_at FROM checkpoints WHERE source = 'youtube';",
+        "options": {}
+      }
+    },
+    {
+      "id": "node-5",
+      "name": "Build jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// One job per region x search query. Edit these lists to change coverage.\nconst REGIONS = ['US', 'AU', 'CA'];\nconst QUERIES = ['amazon finds', 'viral gadget'];\nconst LOOKBACK_DAYS = 7;          // first run: how far back to look\n\nconst runId = $('Start run').first().json.id;\nconst checkpoints = {};\nfor (const c of $('Load checkpoints').all()) {\n  if (c.json.region) checkpoints[c.json.region + '|' + c.json.query] = c.json.last_published_at;\n}\n\nconst jobs = [];\nfor (const region of REGIONS) for (const query of QUERIES) {\n  const last = checkpoints[region + '|' + query];\n  // +1s so the newest video from the last run is not fetched again\n  const after = last ? new Date(new Date(last).getTime() + 1000)\n                     : new Date(Date.now() - LOOKBACK_DAYS * 864e5);\n  jobs.push({ json: { run_id: runId, region, query, published_after: after.toISOString(),\n                      requested_at: new Date().toISOString() } });\n}\nreturn jobs;"
+      }
+    },
+    {
+      "id": "node-6",
+      "name": "YouTube search",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        100
+      ],
+      "credentials": {
+        "httpQueryAuth": {
+          "id": "ytApiKey0001",
+          "name": "YouTube API key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "url": "http://localhost:5680/youtube/v3/search",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "part",
+              "value": "snippet"
+            },
+            {
+              "name": "type",
+              "value": "video"
+            },
+            {
+              "name": "order",
+              "value": "date"
+            },
+            {
+              "name": "maxResults",
+              "value": "25"
+            },
+            {
+              "name": "q",
+              "value": "={{ $json.query }}"
+            },
+            {
+              "name": "regionCode",
+              "value": "={{ $json.region }}"
+            },
+            {
+              "name": "publishedAfter",
+              "value": "={{ $json.published_after }}"
+            }
+          ]
+        },
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1000
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "node-7",
+      "name": "Normalize + classify",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Turns raw API responses into clean rows and classifies failures.\nconst jobs = $('Build jobs').all();\nconst rows = [], problems = [];\nlet units = 0;\n\n$input.all().forEach((res, i) => {\n  const job = jobs[i].json;\n  const code = res.json.statusCode;\n  units += 100;                                   // search.list costs 100 quota units\n  if (code !== 200) {\n    const err = res.json.body?.error || {};\n    const reason = err.errors?.[0]?.reason || 'http_' + code;\n    problems.push({ region: job.region, query: job.query, code, reason, message: err.message });\n    return;\n  }\n  for (const it of res.json.body.items || []) {\n    const id = it.id?.videoId;\n    if (!id) continue;                            // skip channels/playlists\n    rows.push({\n      source: 'youtube', external_id: id,\n      url: 'https://www.youtube.com/watch?v=' + id,\n      title: it.snippet?.title, channel: it.snippet?.channelTitle,\n      region: job.region, query: job.query,\n      published_at: it.snippet?.publishedAt, requested_at: job.requested_at,\n      raw: it,\n    });\n  }\n});\n\nconst limited = problems.some(p => [403, 429].includes(p.code) && /quota|rate/i.test(p.reason));\nconst status = problems.length === 0 ? 'ok'\n             : limited ? 'rate_limited'\n             : problems.length === jobs.length ? 'failed' : 'partial';\n\nreturn [{ json: {\n  run_id: jobs[0].json.run_id, status, rows, fetched: rows.length, units,\n  problems, error: problems.length ? JSON.stringify(problems) : null,\n}}];"
+      }
+    },
+    {
+      "id": "node-8",
+      "name": "Save + finish run",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1440,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "pgSignals001",
+          "name": "Signals Postgres (local)"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH data AS (\n  SELECT * FROM jsonb_to_recordset($1::jsonb) AS r(\n    source text, external_id text, url text, title text, channel text, region text,\n    query text, published_at timestamptz, requested_at timestamptz, raw jsonb)\n),\nins AS (\n  INSERT INTO signals (source, external_id, url, title, channel, region, query,\n                       published_at, requested_at, run_id, raw)\n  SELECT source, external_id, url, title, channel, region, query,\n         published_at, requested_at, $2::bigint, raw FROM data\n  ON CONFLICT (source, external_id) DO NOTHING\n  RETURNING 1\n),\ncp AS (\n  INSERT INTO checkpoints (source, region, query, last_published_at)\n  SELECT source, region, query, max(published_at) FROM data GROUP BY 1, 2, 3\n  ON CONFLICT (source, region, query) DO UPDATE\n    SET last_published_at = GREATEST(checkpoints.last_published_at, EXCLUDED.last_published_at),\n        updated_at = now()\n  RETURNING 1\n)\nUPDATE runs SET\n  finished_at = now(), status = $3, fetched = $4,\n  inserted   = (SELECT count(*) FROM ins),\n  duplicates = $4 - (SELECT count(*) FROM ins),\n  units_used = $5, error = $6\nWHERE id = $2::bigint\nRETURNING id, status, fetched, inserted, duplicates, units_used, error;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.rows), $json.run_id, $json.status, $json.fetched, $json.units, $json.error ] }}"
+        }
+      }
+    },
+    {
+      "id": "node-9",
+      "name": "Any problems?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1680,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "ok",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "node-10",
+      "name": "Alert (plug in Slack/email)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1920,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "node-11",
+      "name": "Done",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1920,
+        200
+      ],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Every 6 hours": {
+      "main": [
+        [
+          {
+            "node": "Start run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Start run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start run": {
+      "main": [
+        [
+          {
+            "node": "Load checkpoints",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load checkpoints": {
+      "main": [
+        [
+          {
+            "node": "Build jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build jobs": {
+      "main": [
+        [
+          {
+            "node": "YouTube search",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "YouTube search": {
+      "main": [
+        [
+          {
+            "node": "Normalize + classify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize + classify": {
+      "main": [
+        [
+          {
+            "node": "Save + finish run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save + finish run": {
+      "main": [
+        [
+          {
+            "node": "Any problems?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any problems?": {
+      "main": [
+        [
+          {
+            "node": "Alert (plug in Slack/email)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Done",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC"
+  },
+  "pinData": {}
+}

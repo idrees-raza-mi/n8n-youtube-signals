@@ -1,0 +1,18 @@
+{
+  "name": "n8n-youtube-signals",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Scheduled n8n workflow: YouTube search per region/keyword into Postgres with dedupe, checkpoints and run logs",
+  "scripts": {
+    "db": "node scripts/postgres.mjs",
+    "mock": "node scripts/mock-youtube.mjs",
+    "check": "node scripts/check.mjs",
+    "build:workflow": "node workflow/build.mjs"
+  },
+  "dependencies": {
+    "embedded-postgres": "^19.0.0-beta.20",
+    "pg": "^8.23.1"
+  },
+  "license": "MIT"
+}
